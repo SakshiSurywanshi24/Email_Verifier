@@ -40,54 +40,33 @@ function getMx(domain) {
   });
 }
 
-// ── Bounce Code Classification (Supports Standard + Enhanced Codes) ──
+// ── Bounce Code Classification ──
 const classifyBounce = (code) => {
   if (!code) return "Unknown";
 
-  const codeStr  = code.toString().trim();
+  const codeStr = code.toString().trim();
   const mainDigit = codeStr[0];
 
-  const hardCodes = [
-    "500","501","502","503","504",
-    "510","511","512","513","523",
-    "530","541","550","551","552",
-    "553","554",
-  ];
-  const softCodes = [
-    "420","421","422","431","432",
-    "441","442","446","447","449",
-    "450","451","452","471",
-  ];
-
-  if (hardCodes.includes(codeStr)) return "Hard";
-  if (softCodes.includes(codeStr)) return "Soft";
-
-  // Enhanced Bounce Codes e.g. 5.1.1
-  if (codeStr.includes(".")) {
-    if (codeStr.startsWith("4.")) return "Soft";
-    if (codeStr.startsWith("5.")) return "Hard";
-  }
-
-  if (mainDigit === "5") return "Hard";
-  if (mainDigit === "4") return "Soft";
-  if (codeStr.startsWith("9")) return "Hard";
+  if (codeStr.startsWith("5")) return "Hard";
+  if (codeStr.startsWith("4")) return "Soft";
 
   return "Unknown";
 };
 
-// ── Raw SMTP check — original accurate logic, unchanged ──
+// ── SMTP check ──
 function smtpCheck(email, mxHost) {
   return new Promise((resolve) => {
     const socket = net.createConnection(25, mxHost);
-    socket.setTimeout(15000);
+    socket.setTimeout(20000);
 
     let step = 0;
     let resolved = false;
+
     let finalResult = {
-      smtp:       false,
-      code:       "Unknown",
+      smtp: false,
+      code: "Unknown",
       bounceType: "Unknown",
-      reason:     "Unknown error",
+      reason: "Unknown error",
     };
 
     const done = (result) => {
@@ -99,36 +78,60 @@ function smtpCheck(email, mxHost) {
     };
 
     socket.on("data", (data) => {
-      const msg       = data.toString();
+      const msg = data.toString();
+      console.log("SMTP Response:", msg); // 🔥 debug log
+
       const codeMatch = msg.match(/^(\d{3})/);
 
+      // Step 1: Greeting
       if (step === 0 && msg.startsWith("220")) {
-        socket.write("HELO test.com\r\n");
+        socket.write("EHLO yourdomain.com\r\n");
         step++;
         return;
       }
 
+      // Step 2: MAIL FROM
       if (step === 1 && msg.startsWith("250")) {
-        socket.write("MAIL FROM:<check@test.com>\r\n");
+        socket.write("MAIL FROM:<verify@yourdomain.com>\r\n");
         step++;
         return;
       }
 
+      // Step 3: RCPT TO
       if (step === 2 && msg.startsWith("250")) {
         socket.write(`RCPT TO:<${email}>\r\n`);
         step++;
         return;
       }
 
+      // Step 4: Final response
       if (step === 3) {
         if (codeMatch) {
-          const code       = codeMatch[1];
+          const code = codeMatch[1];
           const bounceType = classifyBounce(code);
 
           if (code.startsWith("250")) {
-            finalResult = { smtp: true,  code, bounceType: "None", reason: "OK" };
+            finalResult = { smtp: true, code, bounceType: "None", reason: "OK" };
+          }
+          // ✅ Greylisting / temp accept → treat as valid
+          else if (
+            code.startsWith("451") ||
+            code.startsWith("421") ||
+            code.startsWith("450")
+          ) {
+            finalResult = {
+              smtp: true,
+              code,
+              bounceType: "Soft",
+              reason: "Temporary accept (greylisted)",
+            };
           } else {
-            finalResult = { smtp: false, code, bounceType, reason: msg.trim() };
+            finalResult = {
+              smtp: false,
+              code,
+              bounceType,
+              reason: msg.trim(),
+            };
           }
         }
         socket.end();
@@ -136,41 +139,65 @@ function smtpCheck(email, mxHost) {
     });
 
     socket.on("timeout", () =>
-      done({ smtp: false, code: "Timeout",          bounceType: "Soft", reason: "SMTP connection timeout" })
+      done({
+        smtp: false,
+        code: "Timeout",
+        bounceType: "Soft",
+        reason: "SMTP connection timeout",
+      })
     );
-    socket.on("error",   () =>
-      done({ smtp: false, code: "Connection Error", bounceType: "Soft", reason: "SMTP connection error"   })
+
+    socket.on("error", () =>
+      done({
+        smtp: false,
+        code: "Connection Error",
+        bounceType: "Soft",
+        reason: "SMTP connection error",
+      })
     );
-    socket.on("close",   () => done(finalResult));
+
+    socket.on("close", () => done(finalResult));
   });
 }
 
-// ── Main exported function ──
+// ── Main function ──
 exports.checkSMTP = async (email) => {
-  // Guard
   if (!email || !email.includes("@")) {
-    return { smtp: false, code: "Invalid", bounceType: "Hard", reason: "Invalid email format" };
+    return {
+      smtp: false,
+      code: "Invalid",
+      bounceType: "Hard",
+      reason: "Invalid email format",
+    };
   }
+
   const parts = email.split("@");
   if (parts.length !== 2 || !parts[1]) {
-    return { smtp: false, code: "Invalid", bounceType: "Hard", reason: "Invalid email format" };
+    return {
+      smtp: false,
+      code: "Invalid",
+      bounceType: "Hard",
+      reason: "Invalid email format",
+    };
   }
 
   const domain = parts[1].toLowerCase();
 
-  // Cache hit — return instantly
   if (smtpCache.has(email)) return smtpCache.get(email);
 
-  // Cached MX lookup
   const mxHost = await getMx(domain);
 
   if (!mxHost) {
-    const result = { smtp: false, code: "No MX", bounceType: "Hard", reason: "No MX server found" };
+    const result = {
+      smtp: false,
+      code: "No MX",
+      bounceType: "Hard",
+      reason: "No MX server found",
+    };
     smtpCache.set(email, result);
     return result;
   }
 
-  // Real SMTP check — original accurate logic
   const result = await smtpCheck(email, mxHost);
   smtpCache.set(email, result);
   return result;
