@@ -50,7 +50,7 @@ const upload = multer({
 });
 
 /* ----------------------------------------------------
-   Load ROUTES (Auth System)
+   ROUTES
 ---------------------------------------------------- */
 const authRoutes = require("./routes/authRoutes");
 const otpRoutes = require("./routes/otpRoutes");
@@ -63,7 +63,7 @@ app.use("/api/user", userRoutes);
 app.use("/api", findEmailRoutes);
 
 /* ----------------------------------------------------
-   EMAIL VERIFIER HELPER FUNCTIONS
+   HELPER FUNCTIONS
 ---------------------------------------------------- */
 function getBounceType(code) {
   if (!code) return null;
@@ -100,11 +100,22 @@ function buildResult({
       success: smtpInfo.smtp,
       code: smtpInfo.code || null,
       type: getBounceType(smtpInfo.code),
-      message: smtpInfo.reason || "OK",
+      message:
+        smtpInfo.reason ||
+        (smtpInfo.smtp ? "Valid email" : "Could not verify SMTP"),
     },
     score,
-    deliverable: smtpInfo.smtp && !disposable && !catchAll,
-    reason: smtpInfo.reason || "OK",
+
+    // ✅ IMPROVED DELIVERABLE LOGIC
+    deliverable:
+      (smtpInfo.smtp ||
+        smtpInfo.code === "Timeout" ||
+        smtpInfo.code === "Connection Error") &&
+      !disposable,
+
+    reason:
+      smtpInfo.reason ||
+      (smtpInfo.smtp ? "Valid email" : "Could not verify SMTP"),
   };
 }
 
@@ -126,9 +137,11 @@ function invalidSyntaxResult(email) {
 }
 
 /* ----------------------------------------------------
-   Email Validation Core Logic
+   EMAIL VALIDATION CORE
 ---------------------------------------------------- */
 async function validateOne(email) {
+  console.log("Checking email:", email);
+
   if (!checkSyntax(email)) return invalidSyntaxResult(email);
 
   const domain = email.split("@")[1];
@@ -169,11 +182,36 @@ async function validateOne(email) {
     });
   }
 
-  const [catchAllInfo, smtpInfo] = await Promise.all([
-    checkCatchAll(email),
-    checkSMTP(email),
-  ]);
+  // ✅ SAFE SMTP + TIMEOUT
+  let smtpInfo;
 
+  try {
+    const smtpPromise = checkSMTP(email);
+    const timeoutPromise = new Promise((resolve) =>
+      setTimeout(
+        () =>
+          resolve({
+            smtp: false,
+            code: "Timeout",
+            reason: "SMTP timeout",
+          }),
+        20000
+      )
+    );
+
+    smtpInfo = await Promise.race([smtpPromise, timeoutPromise]);
+  } catch (err) {
+    console.log("SMTP Error:", err.message);
+    smtpInfo = {
+      smtp: false,
+      code: "Error",
+      reason: "SMTP failed",
+    };
+  }
+
+  console.log("SMTP Result:", smtpInfo);
+
+  const catchAllInfo = await checkCatchAll(email);
   const disposable = checkDisposable(email);
   const roleBased = checkRoleBased(email);
   const freeEmail = checkFreeEmail(email);
@@ -203,7 +241,7 @@ async function validateOne(email) {
 }
 
 /* ----------------------------------------------------
-   API → Validate Single Email
+   API ROUTES
 ---------------------------------------------------- */
 app.post("/api/validate", async (req, res) => {
   try {
@@ -217,9 +255,6 @@ app.post("/api/validate", async (req, res) => {
   }
 });
 
-/* ----------------------------------------------------
-   API → Validate Multiple Emails
----------------------------------------------------- */
 app.post("/api/validate/multiple", async (req, res) => {
   const { emails } = req.body;
   if (!Array.isArray(emails))
@@ -234,9 +269,6 @@ app.post("/api/validate/multiple", async (req, res) => {
   }
 });
 
-/* ----------------------------------------------------
-   API → Validate CSV
----------------------------------------------------- */
 app.post("/api/validate/csv", upload.single("file"), (req, res) => {
   if (!req.file) return res.status(400).json({ error: "CSV file required" });
 
@@ -265,26 +297,9 @@ app.post("/api/validate/csv", upload.single("file"), (req, res) => {
    HEALTH CHECK
 ---------------------------------------------------- */
 app.get("/", (req, res) => {
-  res.status(200).json({
+  res.json({
     success: true,
-    message: "Merged Email Verifier API is running",
-    version: "2.0.0",
-  });
-});
-
-/* ----------------------------------------------------
-   GLOBAL ERROR HANDLERS
----------------------------------------------------- */
-app.use((req, res) => {
-  res.status(404).json({ success: false, message: "Route not found" });
-});
-
-app.use((err, req, res, next) => {
-  console.error("Error:", err);
-  res.status(err.status || 500).json({
-    success: false,
-    message: err.message || "Internal server error",
-    error: process.env.NODE_ENV === "development" ? err.stack : undefined,
+    message: "Email Verifier API running",
   });
 });
 
@@ -292,20 +307,6 @@ app.use((err, req, res, next) => {
    START SERVER
 ---------------------------------------------------- */
 const PORT = process.env.PORT || 5000;
-const server = app.listen(PORT, () => {
+app.listen(PORT, () => {
   console.log(`🔥 Server running on port ${PORT}`);
-  console.log(`🌍 Environment: ${process.env.NODE_ENV || "development"}`);
-});
-
-/* ----------------------------------------------------
-   PROCESS HANDLERS
----------------------------------------------------- */
-process.on("unhandledRejection", (err) => {
-  console.error("Unhandled Promise Rejection:", err.message);
-  server.close(() => process.exit(1));
-});
-
-process.on("uncaughtException", (err) => {
-  console.error("Uncaught Exception:", err.message);
-  process.exit(1);
 });
